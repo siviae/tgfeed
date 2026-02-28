@@ -3,20 +3,25 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #   "beautifulsoup4>=4.11",
+#   "fastapi>=0.115",
 #   "requests>=2.31",
+#   "uvicorn>=0.30",
 # ]
 # ///
 
 import argparse
+import asyncio
+from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from html import escape
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from fastapi import FastAPI, Query
+from fastapi.responses import JSONResponse, Response
+import uvicorn
 
 TELEGRAM_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_13_6) AppleWebKit/537.36 "
@@ -162,7 +167,8 @@ class TelegramAtomFeedAPI:
                     "url": post_url,
                     "title": self._extract_title(message, post_id),
                     "updated": updated,
-                    "content": self._entry_content(content_html, image_urls, video_urls),
+                    "content": self._entry_content(content_html, image_urls, video_urls)
+                    + f'<br/><br/><p><a href="{escape(post_url)}">Original post</a></p>',
                 }
             )
 
@@ -205,68 +211,52 @@ class TelegramAtomFeedAPI:
         return ET.tostring(feed, encoding="utf-8", xml_declaration=True)
 
 
-class TelegramFeedRequestHandler(BaseHTTPRequestHandler):
-    api = TelegramAtomFeedAPI()
-
-    def do_GET(self):  # noqa: N802
-        parsed = urlparse(self.path)
-        match = re.fullmatch(r"/telegram/channel/([^/]+)", parsed.path)
-
-        if not match:
-            self._send_json(404, '{"error":"route not found"}')
-            return
-
-        channel_id = unquote(match.group(1)).strip("@ ")
-        if not channel_id:
-            self._send_json(400, '{"error":"channel_id is required"}')
-            return
-
-        query = parse_qs(parsed.query)
-        fmt = query.get("format", ["atom"])[0].lower()
-        if fmt != "atom":
-            self._send_json(400, '{"error":"only format=atom is supported"}')
-            return
-
-        try:
-            payload = self.api.build_atom_feed(channel_id)
-        except requests.exceptions.RequestException as err:
-            self._send_json(502, f'{{"error":"{escape(str(err))}"}}')
-            return
-        except Exception as err:  # noqa: BLE001
-            self._send_json(500, f'{{"error":"{escape(str(err))}"}}')
-            return
-
-        self.send_response(200)
-        self.send_header("Content-Type", "application/atom+xml; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def _send_json(self, status_code, body):
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(body.encode("utf-8"))
-
-    def log_message(self, format_, *args):  # noqa: A003
-        return
+api = TelegramAtomFeedAPI()
+app = FastAPI()
 
 
-def run_api_server(host, port):
-    server = HTTPServer((host, port), TelegramFeedRequestHandler)
-    print(f"[TG Feed API] Listening on http://{host}:{port}")
+@app.get("/telegram/channel/{channel_id}")
+async def get_channel_feed(channel_id: str, format: str = Query(default="atom")):
+    channel_id = channel_id.strip("@ ")
+    if not channel_id:
+        return JSONResponse(status_code=400, content={"error": "channel_id is required"})
+
+    if format.lower() != "atom":
+        return JSONResponse(status_code=400, content={"error": "only format=atom is supported"})
+
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n[TG Feed API] Shutdown requested, stopping server...")
-    finally:
-        server.server_close()
-        print("[TG Feed API] Server stopped.")
+        payload = await asyncio.to_thread(api.build_atom_feed, channel_id)
+    except requests.exceptions.RequestException as err:
+        return JSONResponse(status_code=502, content={"error": str(err)})
+    except Exception as err:  # noqa: BLE001
+        return JSONResponse(status_code=500, content={"error": str(err)})
+
+    return Response(
+        content=payload,
+        media_type="application/atom+xml; charset=utf-8",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+def run_api_server(host, port, workers):
+    print(f"[TG Feed API] Listening on http://{host}:{port}")
+    if workers and workers > 1:
+        module_name = Path(__file__).stem
+        uvicorn.run(
+            f"{module_name}:app",
+            host=host,
+            port=port,
+            workers=workers,
+            log_level="info",
+        )
+    else:
+        uvicorn.run(app, host=host, port=port, workers=1, log_level="info")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args()
-    run_api_server(args.host, args.port)
+    run_api_server(args.host, args.port, args.workers)
