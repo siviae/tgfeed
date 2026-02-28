@@ -1,0 +1,3 @@
+*.session
+.DS_Store
+output
