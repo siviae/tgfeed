@@ -36,6 +36,19 @@ def parse_channels_file(path):
     return channels
 
 
+def parse_feed_urls_file(path):
+    urls = []
+
+    with open(path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            urls.append(line)
+
+    return urls
+
+
 def normalize_base_url(api_base):
     parsed = urlparse(api_base)
     if not parsed.scheme:
@@ -44,7 +57,10 @@ def normalize_base_url(api_base):
     return api_base.rstrip("/")
 
 
-def build_opml(channels, api_base, title):
+def build_opml(channels, api_base, title, extra_feed_urls=None):
+    if extra_feed_urls is None:
+        extra_feed_urls = []
+
     now = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
 
     opml = ET.Element("opml", version="2.0")
@@ -70,6 +86,19 @@ def build_opml(channels, api_base, title):
                 "type": "atom",
                 "xmlUrl": xml_url,
                 "htmlUrl": html_url,
+            },
+        )
+
+    for feed_url in extra_feed_urls:
+        ET.SubElement(
+            body,
+            "outline",
+            {
+                "text": feed_url,
+                "title": feed_url,
+                "type": "rss",
+                "xmlUrl": feed_url,
+                "htmlUrl": feed_url,
             },
         )
 
@@ -100,19 +129,31 @@ def parse_args():
         default="Telegram Channel Feeds",
         help="OPML title (default: Telegram Channel Feeds)",
     )
+    parser.add_argument(
+        "--additional-feeds-file",
+        help=(
+            "Optional path to a text file with one existing RSS/Atom feed URL "
+            "per line. These feeds are appended to the OPML output."
+        ),
+    )
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
     channels = parse_channels_file(args.channels_file)
+    extra_feed_urls = (
+        parse_feed_urls_file(args.additional_feeds_file)
+        if args.additional_feeds_file
+        else []
+    )
     api_base = normalize_base_url(args.api_base)
-    opml_bytes = build_opml(channels, api_base, args.title)
+    opml_bytes = build_opml(channels, api_base, args.title, extra_feed_urls)
 
     output_path = Path(args.output)
     output_path.write_bytes(opml_bytes)
 
-    print(f"Wrote {len(channels)} feed(s) to {output_path}")
+    print(f"Wrote {len(channels) + len(extra_feed_urls)} feed(s) to {output_path}")
     return 0
 
 
